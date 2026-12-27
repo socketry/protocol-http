@@ -28,6 +28,9 @@ module Protocol
 					# Will hold remaining data in `#read`.
 					@buffer = nil
 					
+					# Whether `@buffer` is a string the stream cut from a larger one, whose memory it can share: such a string is the stream's own, never frozen nor given to the caller, so it can be given memory of its own.
+					@cut = false
+					
 					@closed = false
 					@closed_read = false
 				end
@@ -60,8 +63,10 @@ module Protocol
 						
 						# Take any previously buffered data and replace it into the given buffer.
 						if @buffer
+							cut = @cut
 							buffer.replace(@buffer)
 							@buffer = nil
+							@cut = false
 						else
 							buffer.clear
 						end
@@ -71,14 +76,16 @@ module Protocol
 								buffer << chunk
 							end
 							
-							# This ensures the subsequent `slice!` works correctly.
 							buffer.force_encoding(Encoding::BINARY)
 							
-							# This will be at least one copy:
-							@buffer = buffer.byteslice(length, buffer.bytesize)
-							
-							# This should be zero-copy:
-							buffer.slice!(length, buffer.bytesize)
+							if buffer.bytesize > length
+								split(buffer, length)
+							else
+								# Leave what a split at `length` would: an empty string after an exact fit, and nothing after a shorter read, at the end of the stream:
+								@buffer = buffer.byteslice(length, 0)
+								
+								unshare(buffer) if cut
+							end
 							
 							if buffer.empty?
 								return nil
@@ -90,7 +97,7 @@ module Protocol
 								buffer << chunk
 							end
 							
-							return buffer
+							return cut ? unshare(buffer) : buffer
 						end
 					end
 					
@@ -103,12 +110,16 @@ module Protocol
 					# @parameter length [Integer] The maximum number of bytes to read.
 					def read_partial(length = nil, buffer = nil)
 						if @buffer
+							# Unless it is divided below, what a previous read left is returned whole:
+							unshare(@buffer) if @cut and !(length and @buffer.bytesize > length)
+							
 							if buffer
 								buffer.replace(@buffer)
 							else
 								buffer = @buffer
 							end
 							@buffer = nil
+							@cut = false
 						else
 							if chunk = read_next
 								if buffer
@@ -124,11 +135,9 @@ module Protocol
 						
 						if buffer and length
 							if buffer.bytesize > length
-								# This ensures the subsequent `slice!` works correctly.
 								buffer.force_encoding(Encoding::BINARY)
 								
-								@buffer = buffer.byteslice(length, buffer.bytesize)
-								buffer.slice!(length, buffer.bytesize)
+								split(buffer, length)
 							end
 						end
 						
@@ -150,6 +159,12 @@ module Protocol
 						return to_enum unless block_given?
 						
 						if @buffer
+							# The caller may keep, or freeze, what is yielded, so it is no longer the stream's to change:
+							if @cut
+								unshare(@buffer)
+								@cut = false
+							end
+							
 							yield @buffer
 							@buffer = nil
 						end
@@ -164,6 +179,8 @@ module Protocol
 					# @parameter length [Integer] The maximum number of bytes to read.
 					# @parameter buffer [String | Nil] The buffer to read into.
 					def read_nonblock(length, buffer = nil, exception: nil)
+						cut = @cut
+						
 						@buffer ||= read_next
 						chunk = nil
 						
@@ -175,9 +192,13 @@ module Protocol
 						if @buffer.bytesize > length
 							chunk = @buffer.byteslice(0, length)
 							@buffer = @buffer.byteslice(length, @buffer.bytesize)
+							@cut = true
 						else
 							chunk = @buffer
 							@buffer = nil
+							@cut = false
+							
+							unshare(chunk) if cut
 						end
 						
 						if buffer
@@ -217,11 +238,7 @@ module Protocol
 							end
 						end
 						
-						@buffer.freeze
-						matched = @buffer.byteslice(0, index+(chomp ? 0 : pattern.bytesize))
-						@buffer = @buffer.byteslice(index+pattern.bytesize, @buffer.bytesize)
-						
-						return matched
+						return take(index+(chomp ? 0 : pattern.bytesize), index+pattern.bytesize)
 					end
 					
 					# Read a single line from the stream.
@@ -255,10 +272,7 @@ module Protocol
 							
 							# If we have gone past the limit, we are done:
 							if limit and offset >= limit
-								@buffer.freeze
-								matched = @buffer.byteslice(0, limit)
-								@buffer = @buffer.byteslice(limit, @buffer.bytesize)
-								return matched
+								return take(limit, limit)
 							end
 							
 							# Read more data:
@@ -267,29 +281,79 @@ module Protocol
 							else
 								# No more data could be read, return the remaining data:
 								buffer = @buffer
+								cut = @cut
 								@buffer = nil
+								@cut = false
 								
 								# Return nil for empty buffers, otherwise return the content:
 								if buffer && !buffer.empty?
-									return buffer
+									return cut ? unshare(buffer) : buffer
 								else
 									return nil
 								end
 							end
 						end
 						
+						if limit and index > limit
+							return take(limit, limit)
+						else
+							return take(index+(chomp ? 0 : separator.bytesize), index+separator.bytesize)
+						end
+					end
+					
+					private
+					
+					# Keep the bytes of `buffer` after `length` for the next read, leaving the first `length` bytes in `buffer`.
+					#
+					# Each part is a string of its own size, unless the rest is the larger part: a slice of a string can keep the whole string alive, so a few bytes read from a large chunk would otherwise hold the whole chunk for as long as they are kept. The larger rest shares the memory of `buffer` instead, since copying it on every read would make reading a chunk in small pieces quadratic.
+					#
+					# @parameter buffer [String] The buffered data, longer than `length`, in binary encoding.
+					# @parameter length [Integer] The number of bytes to leave in `buffer`.
+					def split(buffer, length)
+						if length * 2 < buffer.bytesize
+							# The rest is the larger part, and shares the memory of `buffer` without being copied:
+							@buffer = buffer.byteslice(length, buffer.bytesize)
+							@cut = true
+						else
+							# The rest is the smaller part, and is copied without sharing the memory of `buffer`:
+							@buffer = buffer.unpack1("a*", offset: length)
+							@cut = false
+						end
+						
+						# The bytes read are copied, so that `buffer` keeps none of the memory of the rest:
+						buffer.replace(buffer.byteslice(0, length))
+					end
+					
+					# Give a string the stream cut memory of its own, before it is returned whole.
+					#
+					# The rest kept by a read can be a slice of a much larger string, and cut again by later reads, so that a few bytes would keep the whole string alive. Appending nothing copies `string` only if it shares another string's memory. Strings the input gave are never passed here, since they are not the stream's to change.
+					#
+					# @parameter string [String] A string the stream cut, or the buffer it was replaced into.
+					# @returns [String] The same string.
+					def unshare(string)
+						string << ""
+						
+						return string
+					end
+					
+					# Take the first `size` bytes of the buffered data, for `read_until` and `gets`, keeping the bytes after `length` for the next read.
+					#
+					# Bytes that end before the end of the buffered data are copied by `byteslice`, at their own size. Bytes that reach its end share its memory instead, as they did before: that is a chunk the input gave, or data appended to, which can carry the capacity appending gave it. But a string the stream cut can be a slice of a much larger string, so when the bytes are all of it, it is given memory of its own first.
+					#
+					# @parameter size [Integer] The number of bytes to take.
+					# @parameter length [Integer] The number of bytes to consume, at least `size`.
+					# @returns [String] The bytes taken.
+					def take(size, length)
+						unshare(@buffer) if @cut and size == @buffer.bytesize
+						
 						# Freeze the buffer, as this enables us to use byteslice without generating a hidden copy:
 						@buffer.freeze
 						
-						if limit and index > limit
-							line = @buffer.byteslice(0, limit)
-							@buffer = @buffer.byteslice(limit, @buffer.bytesize)
-						else
-							line = @buffer.byteslice(0, index+(chomp ? 0 : separator.bytesize))
-							@buffer = @buffer.byteslice(index+separator.bytesize, @buffer.bytesize)
-						end
+						taken = @buffer.byteslice(0, size)
+						@buffer = @buffer.byteslice(length, @buffer.bytesize)
+						@cut = true
 						
-						return line
+						return taken
 					end
 				end
 				
@@ -363,6 +427,7 @@ module Protocol
 						@input = nil
 						@closed_read = true
 						@buffer = nil
+						@cut = false
 						
 						input.close(error)
 					end
