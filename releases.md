@@ -1,5 +1,9 @@
 # Releases
 
+## Unreleased
+
+  - `Protocol::HTTP::Body::Stream#read(length)` and `#read_partial(length)` no longer return strings that keep the whole buffered chunk alive: a read of a few bytes from a 64 KiB chunk previously held 64 KiB for as long as the caller kept it. The bytes read are copied into a string of their own size, as are the bytes kept for the next read when they are at most half of what was buffered. The larger rest is kept without a copy, and no longer copied on each read, so reading a chunk in small pieces is linear rather than quadratic. What a previous read left, when `#read`, `#read_partial`, `#read_nonblock`, `#read_until`, `#gets` or `#each` returns all of it, is copied if it shares another string's memory, so that the last line of a chunk no longer keeps the whole chunk alive.
+
 ## v0.72.0
 
   - Clarified body stream lifecycle and ownership, including the directional semantics of `Protocol::HTTP::Body::Stream#close_read`, `#close_write`, and `#close`, how premature input closure affects the associated HTTP exchange, and ownership of streams passed to `Streamable#call`.
