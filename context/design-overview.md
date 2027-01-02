@@ -159,11 +159,11 @@ def call(request)
 end
 
 input = Body::Writable.new
-response = call(... body ...)
+response = call(Request.new(input))
 
 input.write("Hello World")
 input.close
-response.read -> "dlroW olleH"
+response.read # => "dlroW olleH"
 ~~~
 
 The streaming model does not have the same symmetry, and instead opts for a uni-directional flow of information.
@@ -180,12 +180,12 @@ def call(stream)
 end
 
 input = Body::Writable.new
-response = Response.new(...input...)
+response = Response.new(input)
 call(response.stream)
 
 input.write("Hello World")
 input.close
-response.read -> "dlroW olleH"
+response.read # => "dlroW olleH"
 ~~~
 
 The value of this uni-directional flow is that it is natural for the stream to be taken out of the scope imposed by the nested `call(request)` model. However, the user must explicitly close the stream, since it's no longer scoped to the client and/or server.
